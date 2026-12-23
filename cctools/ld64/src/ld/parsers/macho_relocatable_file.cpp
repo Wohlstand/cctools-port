@@ -1140,8 +1140,7 @@ public:
 	uint32_t										absoluteSymbolCount() { return _absoluteSymbolCount; }
 
 	uint32_t										fileLength() const { return _fileLength; }
-	bool											hasStubsSection() { return (_stubsSectionNum != 0); }
-	unsigned int									stubsSectionNum() { return _stubsSectionNum; }
+	bool											hasStubsSection() { return !_stubsSections.empty(); }
 	void											addDtraceExtraInfos(const SourceLocation& src, const char* provider);
 	const char*										scanSymbolTableForAddress(uint64_t addr);
 	bool											warnUnwindConversionProblems() { return _warnUnwindConversionProblems; }
@@ -1313,8 +1312,7 @@ private:
 	bool										_forceHidden;
 	bool										_platformMismatchesAreWarning;
 	uint8_t										_maxDefaultCommonAlignment;
-	unsigned int								_stubsSectionNum;
-	const macho_section<P>*						_stubsMachOSection;
+	std::vector<std::pair<unsigned int, const macho_section<P>*>>	_stubsSections;
 	std::vector<const char*>					_dtraceProviderInfo;
 	std::vector<FixupInAtom>					_allFixups;
 #if SUPPORT_ARCH_arm64e
@@ -1342,8 +1340,7 @@ Parser<A>::Parser(const uint8_t* fileContent, uint64_t fileLength, const char* p
 			_overlappingSymbols(false), _warnUnwindConversionProblems(convertDUI), _hasDataInCodeLabels(false),
 			_keepDwarfUnwind(keepDwarfUnwind), _forceDwarfConversion(forceDwarfConversion),
 			_neverConvertDwarf(neverConvertDwarf),
-			_verboseOptimizationHints(verboseOptimizationHints), _forceHidden(false), _platformMismatchesAreWarning(false),
-			_stubsSectionNum(0), _stubsMachOSection(NULL)
+			_verboseOptimizationHints(verboseOptimizationHints), _forceHidden(false), _platformMismatchesAreWarning(false)
 {
 }
 
@@ -2754,12 +2751,8 @@ void Parser<A>::makeSections()
 		machOSects[count].sect = sect;
 		switch ( sect->flags() & SECTION_TYPE ) {
 			case S_SYMBOL_STUBS:
-				if ( _stubsSectionNum == 0 ) {
-					_stubsSectionNum = i+1;
-					_stubsMachOSection = sect;
-				}
-				else
-					assert(1 && "multiple S_SYMBOL_STUBS sections");
+				_stubsSections.push_back(std::make_pair(i+1, sect));
+				break;
 			case S_LAZY_SYMBOL_POINTERS:
 				break;
 			case S_4BYTE_LITERALS:
@@ -3033,23 +3026,29 @@ Atom<A>* Parser<A>::findAtomByAddress(pint_t addr)
 template <typename A>
 Atom<A>* Parser<A>::findAtomByAddressOrNullIfStub(pint_t addr)
 {
-	if ( hasStubsSection() && (_stubsMachOSection->addr() <= addr) && (addr < (_stubsMachOSection->addr()+_stubsMachOSection->size())) )
-		return NULL;
+	for (const auto& entry : _stubsSections) {
+		const macho_section<P>* stubsSect = entry.second;
+		if ( (stubsSect->addr() <= addr) && (addr < (stubsSect->addr()+stubsSect->size())) )
+			return NULL;
+	}
 	return findAtomByAddress(addr);
 }
 
 template <typename A>
 Atom<A>* Parser<A>::findAtomByAddressOrLocalTargetOfStub(pint_t addr, uint32_t* offsetInAtom)
 {
-	if ( hasStubsSection() && (_stubsMachOSection->addr() <= addr) && (addr < (_stubsMachOSection->addr()+_stubsMachOSection->size())) ) {
-		// target is a stub, remove indirection
-		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, _stubsMachOSection);
-		assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
-		const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
-		// can't be to external weak symbol
-		assert( (this->combineFromSymbol(sym) != ld::Atom::combineByName) || (this->scopeFromSymbol(sym) != ld::Atom::scopeGlobal) );
-		*offsetInAtom = 0;
-		return this->findAtomByName(this->nameFromSymbol(sym));
+	for (const auto& entry : _stubsSections) {
+		const macho_section<P>* stubsSect = entry.second;
+		if ( (stubsSect->addr() <= addr) && (addr < (stubsSect->addr()+stubsSect->size())) ) {
+			// target is a stub, remove indirection
+			uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, stubsSect);
+			assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
+			const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
+			// can't be to external weak symbol
+			assert( (this->combineFromSymbol(sym) != ld::Atom::combineByName) || (this->scopeFromSymbol(sym) != ld::Atom::scopeGlobal) );
+			*offsetInAtom = 0;
+			return this->findAtomByName(this->nameFromSymbol(sym));
+		}
 	}
 	Atom<A>* target = this->findAtomByAddress(addr);
 	*offsetInAtom = addr - target->_objAddress;
@@ -3072,16 +3071,19 @@ Atom<A>* Parser<A>::findAtomByName(const char* name)
 template <typename A>
 void Parser<A>::findTargetFromAddress(pint_t addr, TargetDesc& target)
 {
-	if ( hasStubsSection() && (_stubsMachOSection->addr() <= addr) && (addr < (_stubsMachOSection->addr()+_stubsMachOSection->size())) ) {
-		// target is a stub, remove indirection
-		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, _stubsMachOSection);
-		assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
-		const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
-		target.atom = NULL;
-		target.name = this->nameFromSymbol(sym);
-		target.weakImport = this->weakImportFromSymbol(sym);
-		target.addend = 0;
-		return;
+	for (const auto& entry : _stubsSections) {
+		const macho_section<P>* stubsSect = entry.second;
+		if ( (stubsSect->addr() <= addr) && (addr < (stubsSect->addr()+stubsSect->size())) ) {
+			// target is a stub, remove indirection
+			uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, stubsSect);
+			assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
+			const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
+			target.atom = NULL;
+			target.name = this->nameFromSymbol(sym);
+			target.weakImport = this->weakImportFromSymbol(sym);
+			target.addend = 0;
+			return;
+		}
 	}
 	Section<A>* section = this->sectionForAddress(addr);
 	target.atom = section->findAtomByAddress(addr);
@@ -3114,22 +3116,24 @@ void Parser<A>::findTargetFromAddressAndSectionNum(pint_t addr, unsigned int sec
 		throwf("R_ABS reloc but no absolute symbol at target address");
 	}
 
-	if ( hasStubsSection() && (stubsSectionNum() == sectNum) ) {
-		// target is a stub, remove indirection
-		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, _stubsMachOSection);
-		assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
-		const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
-		// use direct reference when stub is to a static function
-		if ( ((sym.n_type() & N_TYPE) == N_SECT) && (((sym.n_type() & N_EXT) == 0) || (this->nameFromSymbol(sym)[0] == 'L')) ) {
-			this->findTargetFromAddressAndSectionNum(sym.n_value(), sym.n_sect(), target);
+	for (const auto& entry : _stubsSections) {
+		if ( entry.first == sectNum ) {
+			// target is a stub, remove indirection
+			uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, entry.second);
+			assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
+			const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
+			// use direct reference when stub is to a static function
+			if ( ((sym.n_type() & N_TYPE) == N_SECT) && (((sym.n_type() & N_EXT) == 0) || (this->nameFromSymbol(sym)[0] == 'L')) ) {
+				this->findTargetFromAddressAndSectionNum(sym.n_value(), sym.n_sect(), target);
+			}
+			else {
+				target.atom = NULL;
+				target.name = this->nameFromSymbol(sym);
+				target.weakImport = this->weakImportFromSymbol(sym);
+				target.addend = 0;
+			}
+			return;
 		}
-		else {
-			target.atom = NULL;
-			target.name = this->nameFromSymbol(sym);
-			target.weakImport = this->weakImportFromSymbol(sym);
-			target.addend = 0;
-		}
-		return;
 	}
 	Section<A>* section = this->sectionForNum(sectNum);
 	target.atom = section->findAtomByAddress(addr);
