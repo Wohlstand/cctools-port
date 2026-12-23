@@ -6340,8 +6340,10 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 		case ld::Fixup::kindStorePPCAbsHigh16:
 			{
 				assert(target != NULL);
-				if ( target->definition() == ld::Atom::definitionProxy )
-					throwf("half word text relocs not supported in %s", atom->name());
+				if ( target->definition() == ld::Atom::definitionProxy ) {
+					warning("half word text reloc to proxy '%s' in %s", target->name(), atom->name());
+					break;
+				}
 				if ( _options.outputSlidable() ) {
 					if ( inReadOnlySeg )
 						noteTextReloc(atom, target);
